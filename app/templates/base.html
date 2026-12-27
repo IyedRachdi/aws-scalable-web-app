@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Task board</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <h1>Task board</h1>
+    <dl class="server">
+      <div><dt>Served by</dt><dd>{{ instance_id }}</dd></div>
+      <div><dt>Availability Zone</dt><dd>{{ zone }}</dd></div>
+    </dl>
+  </header>
+  <main>{% block content %}{% endblock %}</main>
+</body>
+</html>

@@ -1,0 +1,91 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Security layer - chained Security Groups (CloudFront -> ALB -> app -> database)
+  and the shared secret that proves a request came through our CloudFront distribution.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: scalable-web
+  CloudFrontPrefixListId:
+    Type: String
+    AllowedPattern: "pl-[0-9a-f]+"
+    Description: ID of com.amazonaws.global.cloudfront.origin-facing (looked up by deploy.sh)
+  AlbPort:
+    Type: Number
+    Default: 80
+    AllowedValues: [80, 443]
+    Description: 443 when a custom domain is used. One port only - the prefix list uses 55 of the 60 default SG rules.
+
+Resources:
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ALB - accepts traffic from CloudFront only
+      VpcId: { "Fn::ImportValue": !Sub "${ProjectName}-VpcId" }
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: !Ref AlbPort
+          ToPort: !Ref AlbPort
+          SourcePrefixListId: !Ref CloudFrontPrefixListId
+          Description: CloudFront origin-facing servers
+      SecurityGroupEgress:
+        - { IpProtocol: "-1", CidrIp: 127.0.0.1/32, Description: "Removes the default allow-all rule" }
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-alb-sg" }
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: App instances - accepts traffic from the ALB only (no SSH)
+      VpcId: { "Fn::ImportValue": !Sub "${ProjectName}-VpcId" }
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: "AWS APIs and packages via NAT" }
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-app-sg" }
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Database - accepts PostgreSQL from app instances only
+      VpcId: { "Fn::ImportValue": !Sub "${ProjectName}-VpcId" }
+      SecurityGroupEgress:
+        - { IpProtocol: "-1", CidrIp: 127.0.0.1/32, Description: "Removes the default allow-all rule" }
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-db-sg" }
+
+  # Separate rule resources avoid circular references between the groups.
+  AlbToAppEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties: { GroupId: !Ref AlbSecurityGroup, IpProtocol: tcp, FromPort: 8080, ToPort: 8080, DestinationSecurityGroupId: !Ref AppSecurityGroup }
+  AppFromAlbIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties: { GroupId: !Ref AppSecurityGroup, IpProtocol: tcp, FromPort: 8080, ToPort: 8080, SourceSecurityGroupId: !Ref AlbSecurityGroup }
+  AppToDbEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties: { GroupId: !Ref AppSecurityGroup, IpProtocol: tcp, FromPort: 5432, ToPort: 5432, DestinationSecurityGroupId: !Ref DbSecurityGroup }
+  DbFromAppIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties: { GroupId: !Ref DbSecurityGroup, IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref AppSecurityGroup }
+
+  OriginVerifySecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      Description: Header value CloudFront sends to the ALB; other callers get 403
+      GenerateSecretString:
+        PasswordLength: 40
+        ExcludePunctuation: true
+
+Outputs:
+  AlbSecurityGroupId:
+    Value: !Ref AlbSecurityGroup
+    Export: { Name: !Sub "${ProjectName}-AlbSg" }
+  AppSecurityGroupId:
+    Value: !Ref AppSecurityGroup
+    Export: { Name: !Sub "${ProjectName}-AppSg" }
+  DbSecurityGroupId:
+    Value: !Ref DbSecurityGroup
+    Export: { Name: !Sub "${ProjectName}-DbSg" }
+  OriginVerifySecretArn:
+    Value: !Ref OriginVerifySecret
+    Export: { Name: !Sub "${ProjectName}-OriginVerifySecretArn" }

@@ -1,0 +1,387 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Application layer - WAF-protected Application Load Balancer in front of an
+  Auto Scaling group of private EC2 instances.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: scalable-web
+  AppPackageKey:
+    Type: String
+    Description: S3 key of the application package. A new key triggers a rolling update.
+  InstanceType:
+    Type: String
+    Default: t3.micro
+  MinSize:
+    Type: Number
+    Default: 2
+  MaxSize:
+    Type: Number
+    Default: 6
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  DomainName:
+    Type: String
+    Default: ""
+    Description: Optional, e.g. app.example.com
+  HostedZoneId:
+    Type: String
+    Default: ""
+    Description: Route 53 public hosted zone of the domain (required with DomainName)
+
+Conditions:
+  HasDomain: !Not [!Equals [!Ref DomainName, ""]]
+
+Resources:
+  # ---------- Load balancer ----------
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: application
+      Scheme: internet-facing
+      Subnets: !Split [",", { "Fn::ImportValue": !Sub "${ProjectName}-PublicSubnets" }]
+      SecurityGroups: [{ "Fn::ImportValue": !Sub "${ProjectName}-AlbSg" }]
+      LoadBalancerAttributes:
+        - { Key: routing.http.drop_invalid_header_fields.enabled, Value: "true" }
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: { "Fn::ImportValue": !Sub "${ProjectName}-VpcId" }
+      Protocol: HTTP
+      Port: 8080
+      TargetType: instance
+      # /health is shallow on purpose: a database failover must not make the
+      # Auto Scaling group terminate perfectly good web servers.
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: "30" }
+
+  Certificate:
+    Type: AWS::CertificateManager::Certificate
+    Condition: HasDomain
+    Properties:
+      DomainName: !Ref DomainName
+      SubjectAlternativeNames: [!Sub "origin-${DomainName}"]
+      ValidationMethod: DNS
+      DomainValidationOptions:
+        - { DomainName: !Ref DomainName, HostedZoneId: !Ref HostedZoneId }
+        - { DomainName: !Sub "origin-${DomainName}", HostedZoneId: !Ref HostedZoneId }
+
+  # Default action rejects; only requests carrying the CloudFront secret header pass.
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: !If [HasDomain, 443, 80]
+      Protocol: !If [HasDomain, HTTPS, HTTP]
+      SslPolicy: !If [HasDomain, ELBSecurityPolicy-TLS13-1-2-2021-06, !Ref "AWS::NoValue"]
+      Certificates: !If
+        - HasDomain
+        - - CertificateArn: !Ref Certificate
+        - !Ref AWS::NoValue
+      DefaultActions:
+        - Type: fixed-response
+          FixedResponseConfig: { StatusCode: "403", ContentType: text/plain, MessageBody: Direct access is not allowed }
+  FromCloudFrontRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref Listener
+      Priority: 10
+      Conditions:
+        - Field: http-header
+          HttpHeaderConfig:
+            HttpHeaderName: X-Origin-Verify
+            Values:
+              - Fn::Sub:
+                  - "{{resolve:secretsmanager:${SecretArn}}}"
+                  - SecretArn: { "Fn::ImportValue": !Sub "${ProjectName}-OriginVerifySecretArn" }
+      Actions:
+        - { Type: forward, TargetGroupArn: !Ref TargetGroup }
+
+  OriginRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDomain
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub "origin-${DomainName}"
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt LoadBalancer.DNSName
+        HostedZoneId: !GetAtt LoadBalancer.CanonicalHostedZoneID
+        EvaluateTargetHealth: true
+
+  # ---------- WAF ----------
+  WebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Scope: REGIONAL
+      DefaultAction: { Allow: {} }
+      VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: web-acl }
+      Rules:
+        # Every connection comes from CloudFront, so the limit is keyed on X-Viewer-IP,
+        # which our CloudFront Function overwrites with the real client address.
+        - Name: rate-limit-per-client
+          Priority: 0
+          Action: { Block: {} }
+          Statement:
+            RateBasedStatement:
+              Limit: 1000
+              EvaluationWindowSec: 300
+              AggregateKeyType: FORWARDED_IP
+              ForwardedIPConfig: { HeaderName: X-Viewer-IP, FallbackBehavior: NO_MATCH }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: rate-limit }
+        - Name: aws-common-owasp
+          Priority: 1
+          OverrideAction: { None: {} }
+          Statement:
+            ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesCommonRuleSet }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: common-rules }
+        - Name: aws-sql-injection
+          Priority: 2
+          OverrideAction: { None: {} }
+          Statement:
+            ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesSQLiRuleSet }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: sqli-rules }
+        - Name: aws-known-bad-inputs
+          Priority: 3
+          OverrideAction: { None: {} }
+          Statement:
+            ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesKnownBadInputsRuleSet }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: bad-inputs }
+  WebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Properties:
+      ResourceArn: !Ref LoadBalancer
+      WebACLArn: !GetAtt WebAcl.Arn
+
+  # ---------- Instance identity (least privilege) ----------
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/CloudWatchAgentServerPolicy"
+      Policies:
+        - PolicyName: app-access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: { "Fn::ImportValue": !Sub "${ProjectName}-DbSecretArn" }
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  Fn::Sub:
+                    - "arn:${AWS::Partition}:s3:::${Bucket}/app/*"
+                    - Bucket: { "Fn::ImportValue": !Sub "${ProjectName}-ArtifactBucket" }
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/${ProjectName}/app"
+      RetentionInDays: 14
+
+  # ---------- Compute ----------
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile: { Arn: !GetAtt InstanceProfile.Arn }
+        SecurityGroupIds: [{ "Fn::ImportValue": !Sub "${ProjectName}-AppSg" }]
+        MetadataOptions: { HttpTokens: required, HttpPutResponseHopLimit: 1, HttpEndpoint: enabled }
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: { VolumeSize: 8, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - { Key: Name, Value: !Sub "${ProjectName}-app" }
+        UserData:
+          Fn::Base64:
+            Fn::Sub:
+              - |
+                #!/bin/bash
+                set -euxo pipefail
+                # Always report the outcome to CloudFormation, success or failure.
+                trap '/opt/aws/bin/cfn-signal -e $? --stack ${AWS::StackName} --resource AutoScalingGroup --region ${AWS::Region}' EXIT
+
+                dnf install -y python3.12 python3.12-pip amazon-cloudwatch-agent aws-cfn-bootstrap
+
+                useradd --system --home-dir /opt/app --shell /sbin/nologin webapp
+                mkdir -p /opt/app /var/log/webapp
+                aws s3 cp "s3://${ArtifactBucket}/${AppPackageKey}" /tmp/app.tar.gz --region ${AWS::Region}
+                tar -xzf /tmp/app.tar.gz -C /opt/app
+                python3.12 -m venv /opt/app/venv
+                /opt/app/venv/bin/pip install --no-cache-dir -r /opt/app/requirements.txt
+                curl -fsS -o /opt/app/rds-ca.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
+
+                TOKEN=$(curl -fsS -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')
+                META="curl -fsS -H X-aws-ec2-metadata-token:$TOKEN http://169.254.169.254/latest/meta-data"
+                cat > /etc/webapp.env <<EOF
+                AWS_REGION=${AWS::Region}
+                DB_HOST=${DbEndpoint}
+                DB_NAME=appdb
+                DB_SECRET_ARN=${DbSecretArn}
+                DB_SSLMODE=verify-full
+                DB_SSLROOTCERT=/opt/app/rds-ca.pem
+                INSTANCE_ID=$($META/instance-id)
+                AVAILABILITY_ZONE=$($META/placement/availability-zone)
+                EOF
+                chown -R webapp:webapp /opt/app /var/log/webapp
+
+                cat > /etc/systemd/system/webapp.service <<'EOF'
+                [Unit]
+                Description=Web application
+                After=network-online.target
+                Wants=network-online.target
+                [Service]
+                User=webapp
+                WorkingDirectory=/opt/app
+                EnvironmentFile=/etc/webapp.env
+                ExecStart=/opt/app/venv/bin/gunicorn --no-control-socket --bind 0.0.0.0:8080 --workers 2 --threads 4 --access-logfile /var/log/webapp/access.log --error-logfile /var/log/webapp/error.log app:app
+                Restart=always
+                RestartSec=3
+                NoNewPrivileges=true
+                [Install]
+                WantedBy=multi-user.target
+                EOF
+                systemctl daemon-reload
+                systemctl enable --now webapp
+
+                cat > /opt/aws/amazon-cloudwatch-agent/etc/app.json <<'EOF'
+                {
+                  "metrics": {
+                    "append_dimensions": {"AutoScalingGroupName": "${!aws:AutoScalingGroupName}"},
+                    "aggregation_dimensions": [["AutoScalingGroupName"]],
+                    "metrics_collected": {
+                      "mem": {"measurement": ["mem_used_percent"]},
+                      "disk": {"measurement": ["used_percent"], "resources": ["/"]}
+                    }
+                  },
+                  "logs": {"logs_collected": {"files": {"collect_list": [
+                    {"file_path": "/var/log/webapp/access.log", "log_group_name": "${AppLogGroup}", "log_stream_name": "{instance_id}/access"},
+                    {"file_path": "/var/log/webapp/error.log", "log_group_name": "${AppLogGroup}", "log_stream_name": "{instance_id}/error"}
+                  ]}}}
+                }
+                EOF
+                /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/app.json
+
+                # /ready also checks the database, so a broken release never passes.
+                curl -fsS --retry 30 --retry-delay 5 --retry-all-errors http://127.0.0.1:8080/ready
+              - ArtifactBucket: { "Fn::ImportValue": !Sub "${ProjectName}-ArtifactBucket" }
+                DbEndpoint: { "Fn::ImportValue": !Sub "${ProjectName}-DbEndpoint" }
+                DbSecretArn: { "Fn::ImportValue": !Sub "${ProjectName}-DbSecretArn" }
+
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: FromCloudFrontRule
+    CreationPolicy:
+      ResourceSignal: { Count: !Ref MinSize, Timeout: PT15M }
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: !Ref MinSize
+        MaxBatchSize: 1
+        WaitOnResourceSignals: true
+        PauseTime: PT15M
+        SuspendProcesses: [HealthCheck, ReplaceUnhealthy, AZRebalance, AlarmNotification, ScheduledActions]
+    Properties:
+      VPCZoneIdentifier: !Split [",", { "Fn::ImportValue": !Sub "${ProjectName}-AppSubnets" }]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      MinSize: !Ref MinSize
+      MaxSize: !Ref MaxSize
+      TargetGroupARNs: [!Ref TargetGroup]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      DefaultInstanceWarmup: 180
+      MetricsCollection:
+        - { Granularity: 1Minute }
+
+  # ---------- Scaling policies ----------
+  CpuTargetTracking:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification: { PredefinedMetricType: ASGAverageCPUUtilization }
+        TargetValue: 50
+  RequestTargetTracking:
+    Type: AWS::AutoScaling::ScalingPolicy
+    DependsOn: FromCloudFrontRule
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ALBRequestCountPerTarget
+          ResourceLabel: !Sub "${LoadBalancer.LoadBalancerFullName}/${TargetGroup.TargetGroupFullName}"
+        TargetValue: 1000
+  # Scale-out only: adds capacity faster than target tracking during a sharp spike.
+  SpikeStepScaling:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      PolicyType: StepScaling
+      AdjustmentType: ChangeInCapacity
+      StepAdjustments:
+        - { MetricIntervalLowerBound: 0, MetricIntervalUpperBound: 10, ScalingAdjustment: 1 }
+        - { MetricIntervalLowerBound: 10, ScalingAdjustment: 2 }
+  SpikeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Average CPU at or above 80 percent - triggers step scaling
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions:
+        - { Name: AutoScalingGroupName, Value: !Ref AutoScalingGroup }
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions: [!Ref SpikeStepScaling]
+
+Outputs:
+  AlbDnsName:
+    Value: !GetAtt LoadBalancer.DNSName
+    Export: { Name: !Sub "${ProjectName}-AlbDnsName" }
+  AlbFullName:
+    Value: !GetAtt LoadBalancer.LoadBalancerFullName
+    Export: { Name: !Sub "${ProjectName}-AlbFullName" }
+  TargetGroupFullName:
+    Value: !GetAtt TargetGroup.TargetGroupFullName
+    Export: { Name: !Sub "${ProjectName}-TargetGroupFullName" }
+  AsgName:
+    Value: !Ref AutoScalingGroup
+    Export: { Name: !Sub "${ProjectName}-AsgName" }
+  WebAclName:
+    Value: !Select [0, !Split ["|", !Ref WebAcl]]
+    Export: { Name: !Sub "${ProjectName}-WebAclName" }
+  CertificateArn:
+    Condition: HasDomain
+    Value: !Ref Certificate
+    Export: { Name: !Sub "${ProjectName}-CertificateArn" }

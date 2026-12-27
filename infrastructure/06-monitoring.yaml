@@ -1,0 +1,137 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Monitoring layer - SNS notifications, CloudWatch alarms and an operations dashboard.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: scalable-web
+  AlertEmail:
+    Type: String
+    AllowedPattern: "[^@\\s]+@[^@\\s]+\\.[^@\\s]+"
+    Description: Receives alarms. AWS emails a confirmation link that must be clicked.
+
+Resources:
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription:
+        - { Protocol: email, Endpoint: !Ref AlertEmail }
+
+  SiteDownAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Route 53 cannot reach the site end to end
+      Namespace: AWS/Route53
+      MetricName: HealthCheckStatus
+      Dimensions:
+        - { Name: HealthCheckId, Value: { "Fn::ImportValue": !Sub "${ProjectName}-HealthCheckId" } }
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+  UnhealthyHostsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: At least one instance is failing ALB health checks
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - { Name: LoadBalancer, Value: { "Fn::ImportValue": !Sub "${ProjectName}-AlbFullName" } }
+        - { Name: TargetGroup, Value: { "Fn::ImportValue": !Sub "${ProjectName}-TargetGroupFullName" } }
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+  ServerErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: More than 10 application 5xx responses in 5 minutes
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - { Name: LoadBalancer, Value: { "Fn::ImportValue": !Sub "${ProjectName}-AlbFullName" } }
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+  DbCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Database CPU above 80 percent for 10 minutes
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions:
+        - { Name: DBInstanceIdentifier, Value: { "Fn::ImportValue": !Sub "${ProjectName}-DbInstanceId" } }
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions: [!Ref AlertTopic]
+  DbStorageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Less than 2 GiB of free database storage
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Dimensions:
+        - { Name: DBInstanceIdentifier, Value: { "Fn::ImportValue": !Sub "${ProjectName}-DbInstanceId" } }
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 2147483648
+      ComparisonOperator: LessThanThreshold
+      AlarmActions: [!Ref AlertTopic]
+  # Emails you when the primary fails over to the standby (used in the failover test).
+  DbEventSubscription:
+    Type: AWS::RDS::EventSubscription
+    Properties:
+      SnsTopicArn: !Ref AlertTopic
+      SourceType: db-instance
+      SourceIds: [{ "Fn::ImportValue": !Sub "${ProjectName}-DbInstanceId" }]
+      EventCategories: [failover, failure, availability]
+
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Ref ProjectName
+      DashboardBody:
+        Fn::Sub:
+          - |
+            {"widgets":[
+              {"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{"title":"Requests and latency","region":"${AWS::Region}","period":60,"metrics":[
+                ["AWS/ApplicationELB","RequestCount","LoadBalancer","${Alb}",{"stat":"Sum"}],
+                [".","TargetResponseTime",".",".",{"stat":"p95","yAxis":"right"}]]}},
+              {"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{"title":"Auto Scaling: instances and CPU","region":"${AWS::Region}","period":60,"metrics":[
+                ["AWS/AutoScaling","GroupInServiceInstances","AutoScalingGroupName","${Asg}",{"stat":"Average"}],
+                [".","GroupDesiredCapacity",".",".",{"stat":"Average"}],
+                ["AWS/EC2","CPUUtilization",".",".",{"stat":"Average","yAxis":"right"}]]}},
+              {"type":"metric","x":0,"y":6,"width":8,"height":6,"properties":{"title":"Errors and unhealthy hosts","region":"${AWS::Region}","period":60,"metrics":[
+                ["AWS/ApplicationELB","HTTPCode_Target_5XX_Count","LoadBalancer","${Alb}",{"stat":"Sum"}],
+                [".","UnHealthyHostCount","TargetGroup","${Tg}","LoadBalancer","${Alb}",{"stat":"Maximum"}]]}},
+              {"type":"metric","x":8,"y":6,"width":8,"height":6,"properties":{"title":"WAF allowed and blocked","region":"${AWS::Region}","period":60,"stat":"Sum","metrics":[
+                ["AWS/WAFV2","AllowedRequests","WebACL","${Acl}","Region","${AWS::Region}","Rule","ALL"],
+                [".","BlockedRequests",".",".",".",".",".","."]]}},
+              {"type":"metric","x":16,"y":6,"width":8,"height":6,"properties":{"title":"Database CPU and connections","region":"${AWS::Region}","period":60,"metrics":[
+                ["AWS/RDS","CPUUtilization","DBInstanceIdentifier","${Db}",{"stat":"Average"}],
+                [".","DatabaseConnections",".",".",{"stat":"Average","yAxis":"right"}]]}}
+            ]}
+          - Alb: { "Fn::ImportValue": !Sub "${ProjectName}-AlbFullName" }
+            Tg: { "Fn::ImportValue": !Sub "${ProjectName}-TargetGroupFullName" }
+            Asg: { "Fn::ImportValue": !Sub "${ProjectName}-AsgName" }
+            Acl: { "Fn::ImportValue": !Sub "${ProjectName}-WebAclName" }
+            Db: { "Fn::ImportValue": !Sub "${ProjectName}-DbInstanceId" }
+
+Outputs:
+  AlertTopicArn:
+    Value: !Ref AlertTopic

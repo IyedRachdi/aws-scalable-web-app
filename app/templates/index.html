@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block content %}
+<form class="add" method="post" action="/tasks">
+  <label for="title">New task</label>
+  <div class="row">
+    <input id="title" name="title" maxlength="{{ max_title }}" required autocomplete="off">
+    <button class="primary">Add task</button>
+  </div>
+</form>
+{% if tasks %}
+<ul>
+  {% for id, title, done, created_by in tasks %}
+  <li{% if done %} class="done"{% endif %}>
+    <div>
+      <p>{{ title }}</p>
+      <small>Written by {{ created_by }}</small>
+    </div>
+    <form method="post" action="/tasks/{{ id }}/toggle"><button>{{ "Reopen" if done else "Done" }}</button></form>
+    <form method="post" action="/tasks/{{ id }}/delete"><button aria-label="Delete {{ title }}">Delete</button></form>
+  </li>
+  {% endfor %}
+</ul>
+{% else %}
+<p class="empty">No tasks yet. Add one, then refresh: another server can answer, and the task is still there because it lives in RDS.</p>
+{% endif %}
+{% endblock %}
