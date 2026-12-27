@@ -1,4 +1,4 @@
-# Scalable web application on AWS with ALB and Auto Scaling
+﻿# Scalable web application on AWS with ALB and Auto Scaling
 
 A three-tier web application that keeps running when a server, a database or a whole Availability Zone fails, and adds servers by itself when traffic grows. Everything is defined in CloudFormation and deployed with one command.
 
@@ -52,7 +52,7 @@ The demo app is a small task board (Flask). Its header shows which instance and 
 You need an AWS account and an administrator user (not root). The simplest place to run this is [AWS CloudShell](https://console.aws.amazon.com/cloudshell) in **us-east-1**, where all tools are already installed.
 
 ```bash
-git clone https://github.com/YOUR-USERNAME/aws-scalable-web-app.git
+git clone https://github.com/IyedRachdi/aws-scalable-web-app.git
 cd aws-scalable-web-app
 ALERT_EMAIL=you@example.com ./scripts/deploy.sh
 ```
